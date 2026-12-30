@@ -1,0 +1,23 @@
+{
+  "name": "agents-hub",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "nuxt dev --dotenv ../.env --host 127.0.0.1 --port 4901",
+    "build": "nuxt build",
+    "start": "node .output/server/index.mjs",
+    "typecheck": "nuxt typecheck"
+  },
+  "dependencies": {
+    "nuxt": "^4.7.1",
+    "pg": "^8.23.1",
+    "vue": "^3.5.48",
+    "vue-router": "^5.7.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.3",
+    "vue-tsc": "^3.4.5"
+  }
+}

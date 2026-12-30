@@ -1,0 +1,12 @@
+# В образ идут только исходники: зависимости ставятся и сборка идёт внутри него.
+node_modules
+.nuxt
+.output
+.env
+.env.*
+*.local.json
+.git
+.DS_Store
+*.log
+Dockerfile
+.dockerignore

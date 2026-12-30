@@ -1,0 +1,11 @@
+node_modules/
+.nuxt/
+.output/
+.env
+*.local.json
+.DS_Store
+pgdata/
+
+# Локальные журналы опытов и ключ хаба разработки.
+wake-test/
+.qa-owner-token

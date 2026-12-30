@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "HUB_HOOK" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "HUB_HOOK" }] }],
+    "PreToolUse": [{ "matcher": "Skill|Agent|Task", "hooks": [{ "type": "command", "command": "HUB_HOOK" }] }],
+    "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "HUB_HOOK" }] }],
+    "SubagentStart": [{ "hooks": [{ "type": "command", "command": "HUB_HOOK" }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "HUB_HOOK" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "HUB_HOOK" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "HUB_HOOK" }] }]
+  }
+}

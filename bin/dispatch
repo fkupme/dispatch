@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Dispatch: хаб для команды агентов Claude Code.
+
+  dispatch up              поднять хаб в Docker или обновить его
+  dispatch init [папка]    подключить проект к хабу
+  dispatch open            открыть дашборд
+
+Полный список: dispatch --help.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# Команда лежит в bin/ рядом с исходниками хаба: и при установке, и в копии репозитория.
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+HOME = os.path.expanduser(os.environ.get('DISPATCH_HOME') or '~/.config/dispatch')
+ENV = os.path.join(HOME, 'env')
+DEFAULTS = {'HUB_PORT': '4900', 'HUB_DB_PORT': '54329', 'HUB_HEAVY_SLOTS': '1'}
+# Имя проекта compose. От него зависят имена контейнеров и тома с данными, поэтому оно не меняется.
+PROJECT = 'agents-hub'
+
+
+def die(text):
+    sys.exit(text)
+
+
+def version():
+    try:
+        with open(os.path.join(ROOT, 'VERSION'), encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return 'неизвестна'
+
+
+def read_env():
+    values = {}
+    try:
+        with open(ENV, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    key, value = line.split('=', 1)
+                    values[key.strip()] = value.strip()
+    except FileNotFoundError:
+        pass
+    return values
+
+
+def settings():
+    return {**DEFAULTS, **read_env()}
+
+
+def project_name():
+    return settings().get('DISPATCH_PROJECT') or PROJECT
+
+
+def hub_url():
+    return f"http://127.0.0.1:{settings()['HUB_PORT']}"
+
+
+def running_token():
+    """Ключ владельца уже работающего хаба: чтобы хаб, поднятый из исходников, не сменил ключ."""
+    try:
+        out = subprocess.run(
+            ['docker', 'inspect', f'{project_name()}-app-1', '--format', '{{range .Config.Env}}{{println .}}{{end}}'],
+            capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in out.stdout.splitlines():
+        if line.startswith('HUB_OWNER_TOKEN='):
+            return line.split('=', 1)[1] or None
+    return None
+
+
+def ensure_env():
+    """Файл настроек. Первый запуск создаёт в нём ключ владельца."""
+    values = read_env()
+    if values.get('HUB_OWNER_TOKEN'):
+        return False
+    token = running_token()
+    adopted = bool(token)
+    if not token:
+        token = secrets.token_urlsafe(32)
+    os.makedirs(HOME, exist_ok=True)
+    lines = ['# Настройки Dispatch. Ключ владельца открывает дашборд и управление системами.',
+             f'HUB_OWNER_TOKEN={token}']
+    for key, value in DEFAULTS.items():
+        lines.append(f'{key}={values.get(key, value)}')
+    for key, value in values.items():
+        if key not in DEFAULTS and key != 'HUB_OWNER_TOKEN':
+            lines.append(f'{key}={value}')
+    with open(ENV, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.chmod(ENV, 0o600)
+    print(f'Настройки: {ENV}')
+    print('Ключ владельца взят у работающего хаба.' if adopted else 'Создан ключ владельца.')
+    return True
+
+
+def need_docker():
+    if not shutil.which('docker'):
+        die('Нужен Docker: https://docs.docker.com/get-docker/')
+    try:
+        ok = subprocess.run(['docker', 'info'], capture_output=True, timeout=30).returncode == 0
+    except subprocess.TimeoutExpired:
+        ok = False
+    if not ok:
+        die('Docker установлен, но не запущен. Запустите его и повторите команду.')
+    if subprocess.run(['docker', 'compose', 'version'], capture_output=True).returncode != 0:
+        die('Нужен Docker Compose версии 2 (команда `docker compose`).')
+
+
+def compose(*args, capture=False):
+    cmd = ['docker', 'compose', '-p', project_name(), '-f', os.path.join(ROOT, 'compose.yaml'),
+           '--env-file', ENV, '--profile', 'app', *args]
+    if capture:
+        return subprocess.run(cmd, capture_output=True, text=True)
+    return subprocess.run(cmd)
+
+
+def hub_status(url=None, token=None, timeout=4):
+    """Код ответа хаба на запрос владельца или None, если хаб не отвечает."""
+    url = url or hub_url()
+    token = token if token is not None else settings().get('HUB_OWNER_TOKEN', '')
+    req = urllib.request.Request(f'{url}/api/owner/systems')
+    req.add_header('Authorization', f'Bearer {token}')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as res:
+            return res.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except (urllib.error.URLError, OSError):
+        return None
+
+
+def port_busy(port):
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(('127.0.0.1', int(port))) == 0
+
+
+def load_kit():
+    spec = importlib.util.spec_from_file_location('dispatch_kit', os.path.join(ROOT, 'kit', 'install.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def cmd_up(a):
+    need_docker()
+    ensure_env()
+    conf = settings()
+    was = hub_status()
+    if was is None and port_busy(conf['HUB_PORT']):
+        die(f"Порт {conf['HUB_PORT']} занят другой программой. Поменяйте HUB_PORT в {ENV} и повторите.")
+    if was is None:
+        print('Собираю и поднимаю хаб. Первая сборка занимает несколько минут.')
+    else:
+        print('Обновляю хаб. Он пропадёт на несколько секунд, данные остаются.')
+    if compose('up', '-d', '--build').returncode != 0:
+        die('Docker не поднял хаб. Журнал: dispatch logs')
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        if hub_status() == 200:
+            break
+        time.sleep(2)
+    else:
+        die('Хаб не ответил за три минуты. Журнал: dispatch logs')
+    print()
+    print(f'Хаб работает: {hub_url()}')
+    print('Открыть дашборд: dispatch open. Ключ для входа: dispatch token.')
+    print('Подключить проект: в его папке выполните dispatch init.')
+
+
+def cmd_stop(a):
+    need_docker()
+    if not os.path.exists(ENV):
+        die('Хаб этой командой не поднимали: настроек нет.')
+    compose('stop')
+    print('Хаб остановлен. Данные на месте, поднять снова: dispatch up.')
+
+
+def cmd_status(a):
+    code = hub_status()
+    if code == 200:
+        print(f'Хаб работает: {hub_url()}')
+    elif code is None:
+        print(f'Хаб не отвечает по адресу {hub_url()}. Поднять: dispatch up.')
+    else:
+        print(f'По адресу {hub_url()} отвечает хаб с другим ключом владельца (код {code}).')
+    if shutil.which('docker') and os.path.exists(ENV):
+        compose('ps')
+
+
+def cmd_logs(a):
+    need_docker()
+    if not os.path.exists(ENV):
+        die('Хаб этой командой не поднимали: настроек нет.')
+    try:
+        compose('logs', '--tail', str(a.tail), *(['-f'] if a.follow else []), 'app')
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_open(a):
+    url = hub_url()
+    if hub_status() is None:
+        die(f'Хаб не отвечает по адресу {url}. Поднять: dispatch up.')
+    opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
+    if not shutil.which(opener) or subprocess.run([opener, url]).returncode != 0:
+        print(url)
+    print('Ключ для входа: dispatch token.')
+
+
+def cmd_token(a):
+    token = read_env().get('HUB_OWNER_TOKEN')
+    if not token:
+        die('Ключа ещё нет: его создаёт первый запуск dispatch up.')
+    print(token)
+
+
+def slug_of(name):
+    slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')[:40]
+    return slug if re.fullmatch(r'[a-z0-9][a-z0-9-]{1,40}', slug) else ''
+
+
+def cmd_init(a):
+    project = os.path.abspath(os.path.expanduser(a.path))
+    if not os.path.isdir(project):
+        die(f'Нет папки {project}')
+    kit = load_kit()
+    dest = os.path.join(project, '.claude', 'hub')
+    if os.path.exists(os.path.join(dest, 'hub.json')) and not (a.system or a.token or a.url):
+        print('Проект уже подключён к хабу, обновляю набор.')
+        return cmd_update(a)
+    url = (a.url or hub_url()).rstrip('/')
+    folder = os.path.basename(project)
+    system = a.system or slug_of(folder)
+    if not system:
+        die(f'Из имени папки «{folder}» короткое имя системы не получилось. Задайте его: --system my-app')
+    token = a.token
+    if not token:
+        # Хаб поднят из исходников, а настроек команды ещё нет: берём ключ у работающего хаба.
+        if not read_env().get('HUB_OWNER_TOKEN') and shutil.which('docker') and running_token():
+            ensure_env()
+        owner = settings().get('HUB_OWNER_TOKEN')
+        if not owner:
+            die('Хаб ещё не поднимали: выполните dispatch up. '
+                'Для хаба на другой машине нужны --url и --token системы.')
+        code = hub_status(url, owner)
+        if code is None:
+            die(f'Хаб не отвечает по адресу {url}. Поднять: dispatch up.')
+        if code != 200:
+            die(f'Хаб по адресу {url} не принял ключ владельца из {ENV}.')
+        # Занятое имя и недоступный хаб create_system объясняет сам и завершает команду.
+        token = kit.create_system(url, owner, system, a.name or folder, a.owner_name)
+        print(f'Система «{system}» создана.')
+    dest = kit.connect(project, url, system, token, permissions=not a.no_permissions, with_claude_md=not a.no_claude_md)
+    kit.report(dest, permissions=not a.no_permissions, with_claude_md=not a.no_claude_md)
+
+
+def cmd_update(a):
+    project = os.path.abspath(os.path.expanduser(a.path))
+    dest = os.path.join(project, '.claude', 'hub')
+    try:
+        with open(os.path.join(dest, 'hub.json'), encoding='utf-8') as f:
+            conf = json.load(f)
+        with open(os.path.join(dest, 'hub.local.json'), encoding='utf-8') as f:
+            token = json.load(f)['token']
+    except (OSError, ValueError, KeyError):
+        die(f'В папке {project} нет подключения к хабу (.claude/hub/hub.json и hub.local.json). '
+            'Подключить: dispatch init.')
+    kit = load_kit()
+    no_permissions = getattr(a, 'no_permissions', False)
+    no_claude_md = getattr(a, 'no_claude_md', False)
+    kit.connect(project, conf['url'], conf['system'], token, permissions=not no_permissions, with_claude_md=not no_claude_md)
+    print(f'Набор обновлён: {dest} (версия {version()}).')
+    print('Изменения в .claude/hub закоммить: сессии в рабочих деревьях берут набор из git.')
+    print('Работающим агентам новые правила попадут после того, как они перечитают свои инструкции.')
+
+
+def cmd_doctor(a):
+    bad = 0
+
+    def line(ok, text, hint=''):
+        nonlocal bad
+        if not ok:
+            bad += 1
+        print(('  да   ' if ok else '  НЕТ  ') + text + (f' — {hint}' if hint and not ok else ''))
+
+    print(f'Dispatch {version()}, исходники: {ROOT}')
+    has_docker = bool(shutil.which('docker'))
+    line(has_docker, 'Docker установлен', 'https://docs.docker.com/get-docker/')
+    if has_docker:
+        try:
+            alive = subprocess.run(['docker', 'info'], capture_output=True, timeout=30).returncode == 0
+        except subprocess.TimeoutExpired:
+            alive = False
+        line(alive, 'Docker запущен', 'запустите Docker')
+        line(subprocess.run(['docker', 'compose', 'version'], capture_output=True).returncode == 0,
+             'Docker Compose версии 2', 'обновите Docker')
+    line(sys.version_info >= (3, 9), f'python3 {sys.version.split()[0]}', 'нужен Python 3.9 или новее')
+    line(bool(shutil.which('python3')), 'python3 есть в PATH', 'клиент агентов запускается как python3')
+    line(bool(read_env().get('HUB_OWNER_TOKEN')), f'Настройки и ключ владельца ({ENV})', 'их создаёт dispatch up')
+    code = hub_status()
+    line(code == 200, f'Хаб отвечает: {hub_url()}',
+         'поднять: dispatch up' if code is None else f'хаб отвечает кодом {code}: ключ владельца не подходит')
+    claude = shutil.which('claude')
+    print(('  да   ' if claude else '  ?    ') + 'Claude Code'
+          + ('' if claude else ' — команды claude в PATH нет; если агенты работают в приложении Claude, это не мешает'))
+    sys.exit(1 if bad else 0)
+
+
+def cmd_version(a):
+    print(version())
+
+
+def main():
+    p = argparse.ArgumentParser(prog='dispatch', description='Dispatch: хаб для команды агентов Claude Code.')
+    sub = p.add_subparsers(dest='cmd', metavar='команда')
+
+    sub.add_parser('up', help='поднять хаб в Docker или обновить его').set_defaults(fn=cmd_up)
+    sub.add_parser('stop', help='остановить хаб, данные остаются').set_defaults(fn=cmd_stop)
+    sub.add_parser('status', help='состояние хаба и его адрес').set_defaults(fn=cmd_status)
+    logs = sub.add_parser('logs', help='журнал хаба')
+    logs.add_argument('-f', '--follow', action='store_true', help='следить за журналом')
+    logs.add_argument('--tail', type=int, default=200, help='сколько последних строк показать')
+    logs.set_defaults(fn=cmd_logs)
+    sub.add_parser('open', help='открыть дашборд в браузере').set_defaults(fn=cmd_open)
+    sub.add_parser('token', help='показать ключ владельца для входа в дашборд').set_defaults(fn=cmd_token)
+
+    init = sub.add_parser('init', help='подключить проект к хабу')
+    init.add_argument('path', nargs='?', default='.', help='папка проекта, по умолчанию текущая')
+    init.add_argument('--system', help='короткое имя системы: латиница, цифры, дефис; по умолчанию из имени папки')
+    init.add_argument('--name', help='название системы на дашборде, по умолчанию имя папки')
+    init.add_argument('--owner-name', default='Владелец', help='как агенты называют владельца')
+    init.add_argument('--url', help='адрес хаба, если он не на этой машине')
+    init.add_argument('--token', help='ключ уже созданной системы')
+    init.add_argument('--no-permissions', action='store_true', help='не добавлять разрешение на команды клиента')
+    init.add_argument('--no-claude-md', action='store_true', help='не добавлять раздел о команде в CLAUDE.md')
+    init.set_defaults(fn=cmd_init)
+
+    update = sub.add_parser('update', help='обновить набор в подключённом проекте')
+    update.add_argument('path', nargs='?', default='.', help='папка проекта, по умолчанию текущая')
+    update.add_argument('--no-permissions', action='store_true', help='не добавлять разрешение на команды клиента')
+    update.add_argument('--no-claude-md', action='store_true', help='не трогать раздел о команде в CLAUDE.md')
+    update.set_defaults(fn=cmd_update)
+
+    sub.add_parser('doctor', help='проверить Docker, python3, настройки и хаб').set_defaults(fn=cmd_doctor)
+    sub.add_parser('version', help='версия Dispatch').set_defaults(fn=cmd_version)
+
+    # Строки команды и вывод Docker идут вперемежку: без этого порядок на экране путается.
+    sys.stdout.reconfigure(line_buffering=True)
+    a = p.parse_args()
+    if not a.cmd:
+        p.print_help()
+        return
+    a.fn(a)
+
+
+if __name__ == '__main__':
+    main()

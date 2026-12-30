@@ -1,0 +1,23 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "hub",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "--dir",
+        "hub",
+        "dev"
+      ],
+      "port": 4901
+    },
+    {
+      "name": "hub-qa",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "scripts/dev-qa.sh"
+      ],
+      "port": 4901
+    }
+  ]
+}

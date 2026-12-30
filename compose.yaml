@@ -1,0 +1,63 @@
+# Постоянный хаб: `docker compose --profile app up -d --build`, порт 4900, база hub_prod.
+# Разработка: `docker compose up -d db` и `pnpm dev` в папке hub, порт 4901, база hub.
+# То же делает команда `dispatch up`: она берёт настройки из ~/.config/dispatch/env.
+# Вместе контейнеры ограничены 2 CPU и 2,25 ГБ.
+name: agents-hub
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: hub
+      POSTGRES_PASSWORD: hub
+      POSTGRES_DB: hub
+    ports:
+      - "127.0.0.1:${HUB_DB_PORT:-54329}:5432"
+    volumes:
+      - hub-pgdata:/var/lib/postgresql/data
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=40"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hub -d hub"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 768M
+    restart: unless-stopped
+  app:
+    profiles: ["app"]
+    build: ./hub
+    environment:
+      # Своя база, отдельно от разработки. Контейнер создаёт её при старте, если её нет.
+      DATABASE_URL: postgres://hub:hub@db:5432/hub_prod
+      HUB_OWNER_TOKEN: ${HUB_OWNER_TOKEN:?задайте HUB_OWNER_TOKEN в .env}
+      HUB_HEAVY_SLOTS: ${HUB_HEAVY_SLOTS:-1}
+      NITRO_PORT: "4900"
+    ports:
+      - "127.0.0.1:${HUB_PORT:-4900}:4900"
+    depends_on:
+      db:
+        condition: service_healthy
+    init: true
+    # Запрос идёт через ключ владельца в базу: живым считаем хаб, который видит свои таблицы.
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:4900/api/owner/systems',{headers:{authorization:'Bearer '+process.env.HUB_OWNER_TOKEN},signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 60s
+      start_interval: 2s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.25"
+          memory: 1536M
+    restart: unless-stopped
+volumes:
+  hub-pgdata:
