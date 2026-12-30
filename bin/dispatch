@@ -268,6 +268,23 @@ def cmd_init(a):
         print(f'Система «{system}» создана.')
     dest = kit.connect(project, url, system, token, permissions=not a.no_permissions, with_claude_md=not a.no_claude_md)
     kit.report(dest, permissions=not a.no_permissions, with_claude_md=not a.no_claude_md)
+    trim_on_connect(kit, project, a, fresh=True)
+
+
+def names(text):
+    """Имена через запятую. None, если флаг не задан: тогда остаётся прежний список."""
+    return None if text is None else [n.strip() for n in text.split(',') if n.strip()]
+
+
+def trim_on_connect(kit, project, a, fresh):
+    """Скрывает лишние скиллы при подключении. При обновлении только там, где их уже скрывали."""
+    if getattr(a, 'all_skills', False):
+        return
+    keep = names(getattr(a, 'keep_skills', None))
+    if not fresh and keep is None and not kit.skills_state(project):
+        return
+    print()
+    kit.report_skills(kit.trim_skills(project, keep))
 
 
 def cmd_update(a):
@@ -288,6 +305,35 @@ def cmd_update(a):
     print(f'Набор обновлён: {dest} (версия {version()}).')
     print('Изменения в .claude/hub закоммить: сессии в рабочих деревьях берут набор из git.')
     print('Работающим агентам новые правила попадут после того, как они перечитают свои инструкции.')
+    trim_on_connect(kit, project, a, fresh=False)
+
+
+def cmd_skills(a):
+    project = os.path.abspath(os.path.expanduser(a.path))
+    if not os.path.isdir(project):
+        die(f'Нет папки {project}')
+    kit = load_kit()
+    if a.restore:
+        state = kit.restore_skills(project)
+        n = len(state.get('skills', [])) + len(state.get('plugins', []))
+        print(f'Скиллы и плагины возвращены: {n}. Действует на сессии, открытые после этого.' if n
+              else 'Команда в этом проекте ничего не скрывала.')
+        return
+    keep = names(a.keep)
+    if a.hide or keep is not None:
+        kit.report_skills(kit.trim_skills(project, keep))
+        return
+    shown, hidden = kit.skills_view(project)
+    print(f'На этой машине личных скиллов и включённых плагинов: {len(shown) + len(hidden)}. '
+          f'В этом проекте скрыто: {len(hidden)}.')
+    if shown:
+        print('Видны: ' + ', '.join(shown) + '.')
+    if hidden:
+        print('Скрыты: ' + ', '.join(hidden) + '.')
+    if not kit.skills_state(project):
+        print('Команда в этом проекте ничего не скрывала. Скрыть: dispatch skills --hide.')
+        return
+    print('Оставить нужные: dispatch skills --keep имя,имя. Вернуть все: dispatch skills --restore.')
 
 
 def cmd_doctor(a):
@@ -349,6 +395,9 @@ def main():
     init.add_argument('--token', help='ключ уже созданной системы')
     init.add_argument('--no-permissions', action='store_true', help='не добавлять разрешение на команды клиента')
     init.add_argument('--no-claude-md', action='store_true', help='не добавлять раздел о команде в CLAUDE.md')
+    init.add_argument('--keep-skills', metavar='ИМЕНА',
+                      help='какие личные скиллы и плагины оставить в проекте, через запятую; остальные скрываются')
+    init.add_argument('--all-skills', action='store_true', help='не скрывать в проекте личные скиллы и плагины')
     init.set_defaults(fn=cmd_init)
 
     update = sub.add_parser('update', help='обновить набор в подключённом проекте')
@@ -356,6 +405,15 @@ def main():
     update.add_argument('--no-permissions', action='store_true', help='не добавлять разрешение на команды клиента')
     update.add_argument('--no-claude-md', action='store_true', help='не трогать раздел о команде в CLAUDE.md')
     update.set_defaults(fn=cmd_update)
+
+    skills = sub.add_parser('skills', help='какие личные скиллы и плагины видны командам в проекте',
+                            description='Без флагов показывает, что скрыто в проекте. Скрытие действует только '
+                                        'на этот проект и записывается в .claude/settings.local.json.')
+    skills.add_argument('path', nargs='?', default='.', help='папка проекта, по умолчанию текущая')
+    skills.add_argument('--hide', action='store_true', help='скрыть личные скиллы и плагины этой машины')
+    skills.add_argument('--keep', metavar='ИМЕНА', help='скрыть все, кроме названных через запятую')
+    skills.add_argument('--restore', action='store_true', help='вернуть всё, что скрыла команда')
+    skills.set_defaults(fn=cmd_skills)
 
     sub.add_parser('doctor', help='проверить Docker, python3, настройки и хаб').set_defaults(fn=cmd_doctor)
     sub.add_parser('version', help='версия Dispatch').set_defaults(fn=cmd_version)
